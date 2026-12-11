@@ -1,0 +1,6 @@
+﻿# Direct dependencies only (pip installs their sub-dependencies automatically).
+Django>=6.1,<6.2
+djangorestframework>=3.18,<3.19
+psycopg[binary]>=3.3,<3.4
+django-cors-headers>=4.9,<5
+django-environ>=0.12
