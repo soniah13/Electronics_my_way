@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+from datetime import timedelta
 from pathlib import Path
 
 import environ
@@ -41,9 +42,15 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     # Third-party
     'rest_framework',
+    'rest_framework_simplejwt.token_blacklist',
     'corsheaders',
-    # Our apps are added here as we create them (accounts, organizations, catalog).
+    # Our apps
+    'accounts',
+    'emw_app',
 ]
+
+# Our own user model: people sign in with email and have a role.
+AUTH_USER_MODEL = 'accounts.User'
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
@@ -86,9 +93,19 @@ DATABASES = {
         'USER': env('DB_USER'),
         'PASSWORD': env('DB_PASSWORD'),
         'HOST': env('DB_HOST', default='localhost'),
-        'PORT': env('DB_PORT', default='5433'),
+        'PORT': env('DB_PORT', default='5432'),
+        # Reuse each database connection for a while instead of opening a new one
+        # on every request (opening one is slow). Health checks drop dead ones.
+        'CONN_MAX_AGE': env.int('DB_CONN_MAX_AGE', default=60),
+        'CONN_HEALTH_CHECKS': True,
     }
 }
+
+# Cache: also stores rate-limit counters. The default lives inside one server
+# process, which is fine on your computer. In production, with several workers,
+# set CACHE_URL to a shared Redis (e.g. redis://localhost:6379/1) so the limits
+# hold across all of them.
+CACHES = {'default': env.cache('CACHE_URL', default='locmemcache://')}
 
 # Which websites may call the API from a browser (the Next.js dev server).
 CORS_ALLOWED_ORIGINS = env.list(
@@ -105,6 +122,7 @@ AUTH_PASSWORD_VALIDATORS = [
     },
     {
         'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
+        'OPTIONS': {'min_length': 10},
     },
     {
         'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
@@ -113,6 +131,82 @@ AUTH_PASSWORD_VALIDATORS = [
         'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
     },
 ]
+
+
+# Argon2 is the strongest hasher Django ships. Older hashes still work and get
+# upgraded the next time that user signs in.
+PASSWORD_HASHERS = [
+    'django.contrib.auth.hashers.Argon2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher',
+    'django.contrib.auth.hashers.ScryptPasswordHasher',
+]
+
+
+# API: every endpoint needs a signed-in user unless a view says otherwise.
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': [
+        'rest_framework_simplejwt.authentication.JWTAuthentication',
+    ],
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.IsAuthenticated',
+    ],
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+        'rest_framework.throttling.ScopedRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': '100/hour',
+        'user': '2000/hour',
+        'auth': env('AUTH_THROTTLE_RATE', default='10/minute'),  # per IP: sign-in, sign-up, reset
+        'auth_email': env('AUTH_EMAIL_THROTTLE_RATE', default='10/hour'),  # per email: sign-in, reset
+    },
+    # Behind a load balancer every request seems to come from the balancer's IP.
+    # Set this to the number of proxies in front of Django so limits use the real IP.
+    'NUM_PROXIES': env.int('NUM_PROXIES', default=None),
+    # Lists come back in pages of 20, so a large table never loads all at once.
+    'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
+    'PAGE_SIZE': 20,
+}
+
+# Short-lived access tokens; refresh tokens rotate and the old one is blacklisted,
+# so a stolen refresh token stops working once the real user refreshes.
+SIMPLE_JWT = {
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=15),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
+    'ROTATE_REFRESH_TOKENS': True,
+    'BLACKLIST_AFTER_ROTATION': True,
+    'UPDATE_LAST_LOGIN': True,
+    'AUTH_HEADER_TYPES': ('Bearer',),
+    # Changing a password also kills access tokens already handed out,
+    # not just refresh tokens.
+    'CHECK_REVOKE_TOKEN': True,
+}
+
+# Password-reset links work for 1 hour (Django's default is 3 days).
+PASSWORD_RESET_TIMEOUT = 60 * 60
+
+# Where the website lives; used to build links in emails (e.g. password reset).
+FRONTEND_URL = env('FRONTEND_URL', default='http://localhost:3000')
+
+# The admin site's address. Use something hard to guess in production, so bots
+# scanning for /admin/ don't find the sign-in page.
+ADMIN_URL = env('DJANGO_ADMIN_URL', default='admin/')
+
+# Logs go to the console (the hosting service collects them). Failed sign-ins and
+# Django's own security warnings are always logged.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {'plain': {'format': '{asctime} {levelname} {name}: {message}', 'style': '{'}},
+    'handlers': {'console': {'class': 'logging.StreamHandler', 'formatter': 'plain'}},
+    'root': {'handlers': ['console'], 'level': 'WARNING'},
+    'loggers': {
+        'accounts.security': {'handlers': ['console'], 'level': 'INFO', 'propagate': False},
+        'django.security': {'handlers': ['console'], 'level': 'WARNING', 'propagate': False},
+    },
+}
 
 
 # Internationalization
@@ -136,8 +230,46 @@ STATIC_URL = 'static/'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+# On your computer emails are printed in the server console. In production set
+# EMAIL_HOST (and the rest) so they are really sent over SMTP.
+if env('EMAIL_HOST', default=''):
+    MAILERS = {
+        'default': {
+            'BACKEND': 'django.core.mail.backends.smtp.EmailBackend',
+            'OPTIONS': {
+                'host': env('EMAIL_HOST'),
+                'port': env.int('EMAIL_PORT', default=587),
+                'username': env('EMAIL_HOST_USER', default=''),
+                'password': env('EMAIL_HOST_PASSWORD', default=''),
+                'use_tls': env.bool('EMAIL_USE_TLS', default=True),
+                'timeout': 10,
+            },
+        },
+    }
+else:
+    MAILERS = {
+        'default': {
+            'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+        },
+    }
+DEFAULT_FROM_EMAIL = env('DEFAULT_FROM_EMAIL', default='Electronics My Way <no-reply@localhost>')
+
+
+# Production security. These switch on automatically when DEBUG is off.
+SESSION_COOKIE_HTTPONLY = True
+CSRF_COOKIE_HTTPONLY = True
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+
+if not DEBUG:
+    SECURE_SSL_REDIRECT = env.bool('DJANGO_SECURE_SSL_REDIRECT', default=True)
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = 60 * 60 * 24 * 365
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+    CSRF_TRUSTED_ORIGINS = env.list('CSRF_TRUSTED_ORIGINS', default=[])
+    SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
+    SECURE_CROSS_ORIGIN_OPENER_POLICY = 'same-origin'
+    REST_FRAMEWORK['DEFAULT_RENDERER_CLASSES'] = ['rest_framework.renderers.JSONRenderer']
