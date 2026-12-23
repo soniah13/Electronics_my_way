@@ -1,5 +1,11 @@
 from django.contrib.auth.models import AbstractUser, BaseUserManager
 from django.db import models
+from django.db.models.functions import Lower
+
+
+def normalize_email(email):
+    """One spelling per address: trimmed and lowercase, so Amina@X.com and amina@x.com match."""
+    return (email or '').strip().lower()
 
 
 class UserManager(BaseUserManager):
@@ -10,11 +16,15 @@ class UserManager(BaseUserManager):
     def _create_user(self, email, password, **extra_fields):
         if not email:
             raise ValueError('An email address is required.')
-        email = self.normalize_email(email).lower()
-        user = self.model(email=email, **extra_fields)
+        user = self.model(email=normalize_email(email), **extra_fields)
         user.set_password(password)
         user.save(using=self._db)
         return user
+
+    def get_by_natural_key(self, email):
+        # Used by sign-in. Emails are stored lowercase, so an exact match on the
+        # lowercased input uses the unique index and ignores capitals.
+        return self.get(email=normalize_email(email))
 
     def create_user(self, email, password=None, **extra_fields):
         extra_fields.setdefault('is_staff', False)
@@ -50,9 +60,22 @@ class User(AbstractUser):
 
     class Meta:
         ordering = ['email']
+        constraints = [
+            # The database itself refuses mixed-case emails, so two accounts can
+            # never differ only by capitals, whatever code path saves them.
+            models.CheckConstraint(condition=models.Q(email=Lower('email')), name='user_email_lowercase'),
+        ]
 
     def __str__(self):
         return self.email
+
+    def clean(self):
+        super().clean()
+        self.email = normalize_email(self.email)
+
+    def save(self, *args, **kwargs):
+        self.email = normalize_email(self.email)
+        super().save(*args, **kwargs)
 
     @property
     def is_instructor(self):

@@ -2,10 +2,13 @@ import re
 
 from django.core import mail
 from django.core.cache import cache
+from django.db import IntegrityError, connection, transaction
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from rest_framework.test import APITestCase
 
 from .models import User
+from .views import revoke_all_tokens
 
 PASSWORD = 'Resistor-Ohm-4821'
 
@@ -184,3 +187,82 @@ class HealthTests(AuthTestCase):
         res = self.client.get(reverse('health'))
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json(), {'status': 'ok'})
+
+
+class EmailCaseTests(AuthTestCase):
+    def test_login_ignores_capitals_in_email(self):
+        self.make_user()
+        self.assertEqual(self.login(email='  AMINA@Example.com ').status_code, 200)
+
+    def test_saving_lowercases_email(self):
+        user = self.make_user()
+        user.email = 'Amina.New@Example.COM'
+        user.save()
+        user.refresh_from_db()
+        self.assertEqual(user.email, 'amina.new@example.com')
+
+    def test_database_refuses_mixed_case_email(self):
+        self.make_user()
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            User.objects.filter(email='amina@example.com').update(email='Amina@example.com')
+
+    def test_admin_add_form_lowercases_email(self):
+        admin = User.objects.create_superuser(email='admin@example.com', password=PASSWORD)
+        self.client.force_login(admin)
+        res = self.client.post(reverse('admin:accounts_user_add'), {
+            'email': 'Mixed@Example.com', 'password1': PASSWORD, 'password2': PASSWORD,
+            'role': 'student', 'usable_password': 'true',
+        })
+        self.assertEqual(res.status_code, 302)
+        self.assertTrue(User.objects.filter(email='mixed@example.com').exists())
+
+
+class HardeningTests(AuthTestCase):
+    def test_access_token_dies_when_password_changes(self):
+        user = self.make_user()
+        access = self.login().data['access']
+        user.set_password('Capacitor-Farad-7390')
+        user.save()
+        self.auth(access)
+        self.assertEqual(self.client.get(reverse('accounts:me')).status_code, 401)
+
+    def test_oversized_password_rejected_without_hashing(self):
+        huge = 'x' * 10_000
+        res = self.client.post(reverse('accounts:register'), {'email': 'b@example.com', 'password': huge})
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.login(password=huge).status_code, 400)
+
+    def test_login_limited_per_email_even_from_many_ips(self):
+        self.make_user()
+        codes = [
+            self.client.post(reverse('accounts:login'), {'email': 'amina@example.com', 'password': 'nope'},
+                             REMOTE_ADDR=f'10.0.0.{i}').status_code
+            for i in range(11)
+        ]
+        self.assertEqual(codes[:10], [401] * 10)
+        self.assertEqual(codes[10], 429)
+
+    def test_revoking_tokens_takes_constant_queries(self):
+        user = self.make_user()
+        for _ in range(5):
+            self.login()
+        with CaptureQueriesContext(connection) as ctx:
+            revoke_all_tokens(user)
+        self.assertLessEqual(len(ctx.captured_queries), 2)
+
+    def test_disabled_account_cannot_reset_password(self):
+        user = self.make_user()
+        self.client.post(reverse('accounts:password-reset'), {'email': user.email})
+        uid, token = re.search(r'uid=([^&\s]+)&token=(\S+)', mail.outbox[0].body).groups()
+        user.is_active = False
+        user.save()
+        res = self.client.post(reverse('accounts:password-reset-confirm'),
+                               {'uid': uid, 'token': token, 'new_password': 'Inductor-Henry-5512'})
+        self.assertEqual(res.status_code, 400)
+
+    def test_failed_login_is_logged_with_masked_email(self):
+        self.make_user()
+        with self.assertLogs('accounts.security', level='WARNING') as logs:
+            self.login(password='wrong-password')
+        self.assertIn('a****@example.com', logs.output[0])
+        self.assertNotIn('amina@example.com', logs.output[0])
