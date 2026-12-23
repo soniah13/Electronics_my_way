@@ -1,4 +1,5 @@
 import re
+import secrets
 
 from django.core import mail
 from django.core.cache import cache
@@ -10,7 +11,18 @@ from rest_framework.test import APITestCase
 from .models import User
 from .views import revoke_all_tokens
 
-PASSWORD = 'Resistor-Ohm-4821'
+
+
+def random_password():
+    """A fresh strong password for each test run, so no password ever lives in the code."""
+    return f'Tp-{secrets.token_urlsafe(18)}'
+
+
+PASSWORD = random_password()
+NEW_PASSWORD = random_password()
+ANOTHER_PASSWORD = random_password()
+WRONG_PASSWORD = random_password()
+WEAK_PASSWORD = 'a' * 3  # too short on purpose
 
 
 class AuthTestCase(APITestCase):
@@ -66,7 +78,7 @@ class RegisterTests(AuthTestCase):
         self.assertEqual(res.status_code, 400)
 
     def test_weak_password_rejected(self):
-        res = self.client.post(self.url, {'email': 'brian@example.com', 'password': 'password'})
+        res = self.client.post(self.url, {'email': 'brian@example.com', 'password': WEAK_PASSWORD})
         self.assertEqual(res.status_code, 400)
         self.assertIn('password', res.data)
 
@@ -83,7 +95,7 @@ class LoginLogoutTests(AuthTestCase):
 
     def test_wrong_password_rejected(self):
         self.make_user()
-        self.assertEqual(self.login(password='wrong-password').status_code, 401)
+        self.assertEqual(self.login(password=WRONG_PASSWORD).status_code, 401)
 
     def test_inactive_user_cannot_login(self):
         self.make_user(is_active=False)
@@ -134,10 +146,10 @@ class PasswordTests(AuthTestCase):
         tokens = self.login().data
         self.auth(tokens['access'])
         res = self.client.post(reverse('accounts:password-change'),
-                               {'current_password': PASSWORD, 'new_password': 'Capacitor-Farad-7390'})
+                               {'current_password': PASSWORD, 'new_password': NEW_PASSWORD})
         self.assertEqual(res.status_code, 200)
         user.refresh_from_db()
-        self.assertTrue(user.check_password('Capacitor-Farad-7390'))
+        self.assertTrue(user.check_password(NEW_PASSWORD))
         again = self.client.post(reverse('accounts:token-refresh'), {'refresh': tokens['refresh']})
         self.assertEqual(again.status_code, 401)
 
@@ -145,7 +157,7 @@ class PasswordTests(AuthTestCase):
         self.make_user()
         self.auth(self.login().data['access'])
         res = self.client.post(reverse('accounts:password-change'),
-                               {'current_password': 'wrong', 'new_password': 'Capacitor-Farad-7390'})
+                               {'current_password': WRONG_PASSWORD, 'new_password': NEW_PASSWORD})
         self.assertEqual(res.status_code, 400)
 
     def test_reset_flow(self):
@@ -156,14 +168,14 @@ class PasswordTests(AuthTestCase):
         uid, token = re.search(r'uid=([^&\s]+)&token=(\S+)', mail.outbox[0].body).groups()
 
         res = self.client.post(reverse('accounts:password-reset-confirm'),
-                               {'uid': uid, 'token': token, 'new_password': 'Inductor-Henry-5512'})
+                               {'uid': uid, 'token': token, 'new_password': NEW_PASSWORD})
         self.assertEqual(res.status_code, 200)
         user.refresh_from_db()
-        self.assertTrue(user.check_password('Inductor-Henry-5512'))
+        self.assertTrue(user.check_password(NEW_PASSWORD))
 
         # The link works only once.
         res = self.client.post(reverse('accounts:password-reset-confirm'),
-                               {'uid': uid, 'token': token, 'new_password': 'Diode-Volt-3307'})
+                               {'uid': uid, 'token': token, 'new_password': ANOTHER_PASSWORD})
         self.assertEqual(res.status_code, 400)
 
     def test_reset_does_not_reveal_unknown_emails(self):
@@ -178,7 +190,7 @@ class PasswordTests(AuthTestCase):
 class ThrottleTests(AuthTestCase):
     def test_login_is_rate_limited(self):
         self.make_user()
-        codes = [self.login(password='wrong-password').status_code for _ in range(11)]
+        codes = [self.login(password=WRONG_PASSWORD).status_code for _ in range(11)]
         self.assertEqual(codes[-1], 429)
 
 
@@ -221,7 +233,7 @@ class HardeningTests(AuthTestCase):
     def test_access_token_dies_when_password_changes(self):
         user = self.make_user()
         access = self.login().data['access']
-        user.set_password('Capacitor-Farad-7390')
+        user.set_password(NEW_PASSWORD)
         user.save()
         self.auth(access)
         self.assertEqual(self.client.get(reverse('accounts:me')).status_code, 401)
@@ -235,7 +247,7 @@ class HardeningTests(AuthTestCase):
     def test_login_limited_per_email_even_from_many_ips(self):
         self.make_user()
         codes = [
-            self.client.post(reverse('accounts:login'), {'email': 'amina@example.com', 'password': 'nope'},
+            self.client.post(reverse('accounts:login'), {'email': 'amina@example.com', 'password': WRONG_PASSWORD},
                              REMOTE_ADDR=f'10.0.0.{i}').status_code
             for i in range(11)
         ]
@@ -257,12 +269,12 @@ class HardeningTests(AuthTestCase):
         user.is_active = False
         user.save()
         res = self.client.post(reverse('accounts:password-reset-confirm'),
-                               {'uid': uid, 'token': token, 'new_password': 'Inductor-Henry-5512'})
+                               {'uid': uid, 'token': token, 'new_password': NEW_PASSWORD})
         self.assertEqual(res.status_code, 400)
 
     def test_failed_login_is_logged_with_masked_email(self):
         self.make_user()
         with self.assertLogs('accounts.security', level='WARNING') as logs:
-            self.login(password='wrong-password')
+            self.login(password=WRONG_PASSWORD)
         self.assertIn('a****@example.com', logs.output[0])
         self.assertNotIn('amina@example.com', logs.output[0])
